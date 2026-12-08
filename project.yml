@@ -12,7 +12,18 @@ targets:
     type: application
     platform: iOS
     sources:
-      - SizeDown
+      - path: SizeDown
+        excludes:
+          - "AppIcon/icon-1024.png.b64"
+    preBuildScripts:
+      - name: Generate App Icon PNG from base64
+        script: |
+          B64="$SRCROOT/SizeDown/AppIcon/icon-1024.png.b64"
+          PNG="$SRCROOT/SizeDown/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          if [ -f "$B64" ]; then
+            base64 -D -i "$B64" -o "$PNG"
+            echo "Generated app icon: $PNG ($(stat -f%z "$PNG") bytes)"
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: jp.tack2427.sizedown
@@ -26,6 +37,7 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
         INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "選んだ動画や写真を読み取って圧縮するために、写真ライブラリへのアクセスを使います。"
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "圧縮した動画や写真を写真ライブラリへ自動で保存するために使います。"
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Manual

@@ -19,11 +19,32 @@ enum CompressionMode: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .quality:
-            return "解像度を保ったままHEVCでじっくり圧縮。目標サイズに合うまで最大5回まで再調整します。"
+            return "解像度と音質をできるだけ元のまま守って圧縮します。"
         case .balanced:
-            return "最大1080pに抑えてHEVC優先で圧縮。画質と速さのちょうどいいところです。"
+            return "画質・音質・なめらかさをある程度保ちながら小さくします。"
         case .speed:
-            return "最大720p・H.264で一気に圧縮。長い動画でも速く終わります。"
+            return "画質を落としてでも、速く・確実に目標サイズまで小さくします。"
+        }
+    }
+
+    /// カードに表示する仕様の目安
+    var specLines: [String] {
+        switch self {
+        case .quality:
+            return ["解像度: 元のまま（最大4K）", "音質: 元に近い（最大192kbps）", "速さ: ゆっくり（最大6回まで調整）"]
+        case .balanced:
+            return ["解像度: 動画に合わせて自動調整", "音質: 下限96kbpsで守る", "速さ: ふつう（最大4回まで調整）"]
+        case .speed:
+            return ["解像度: 大きく落とす場合あり", "音質: 64kbpsまで落とす", "速さ: 最速（ほぼ1回で完了）"]
+        }
+    }
+
+    /// カードに表示する「こんな時に」
+    var recommendation: String {
+        switch self {
+        case .quality: return "こんな時に: 画質を落としたくない動画に"
+        case .balanced: return "こんな時に: 普段使いはこれがおすすめ"
+        case .speed: return "こんな時に: 長い動画を急いで送りたい時に"
         }
     }
 

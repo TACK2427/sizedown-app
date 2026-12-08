@@ -31,24 +31,29 @@ enum CompressionError: LocalizedError {
     }
 }
 
-/// モードごとのエンコード設定
-private struct ModeConfig {
-    /// 出力の高さ上限（nil = 元のまま、ただし4K上限）
-    var maxHeight: CGFloat?
+/// モードごとの調整方針（v1.1: 固定値ではなく入力ごとに計算する変動式）
+private struct ModeTuning {
     var preferHEVC: Bool
-    var audioBitrate: Int
     var maxAttempts: Int
-    /// 収まらなかった時にビットレートを下げる係数
+    /// 収まらなかった時に映像ビットレートを下げる係数
     var bitrateScale: Double
+    /// バランス／速度で解像度を選ぶときの「1画素・1フレームあたりビット数」の下限。
+    /// これを満たす一番高い解像度を選ぶ（画質優先では解像度維持が原則なので未使用）
+    var bppThreshold: Double
+    /// 速度優先で1回に収めるための安全マージン（映像ビットレートへの係数）
+    var videoSafetyFactor: Double
 
-    static func config(for mode: CompressionMode) -> ModeConfig {
+    static func tuning(for mode: CompressionMode) -> ModeTuning {
         switch mode {
         case .quality:
-            return ModeConfig(maxHeight: 2160, preferHEVC: true, audioBitrate: 128_000, maxAttempts: 5, bitrateScale: 0.92)
+            return ModeTuning(preferHEVC: true, maxAttempts: 6, bitrateScale: 0.94,
+                              bppThreshold: 0, videoSafetyFactor: 1.0)
         case .balanced:
-            return ModeConfig(maxHeight: 1080, preferHEVC: true, audioBitrate: 96_000, maxAttempts: 3, bitrateScale: 0.92)
+            return ModeTuning(preferHEVC: true, maxAttempts: 4, bitrateScale: 0.92,
+                              bppThreshold: 0.045, videoSafetyFactor: 1.0)
         case .speed:
-            return ModeConfig(maxHeight: 720, preferHEVC: false, audioBitrate: 64_000, maxAttempts: 2, bitrateScale: 0.90)
+            return ModeTuning(preferHEVC: false, maxAttempts: 2, bitrateScale: 0.90,
+                              bppThreshold: 0.10, videoSafetyFactor: 0.92)
         }
     }
 }
@@ -86,25 +91,102 @@ final class VideoCompressor: @unchecked Sendable {
         }
         let naturalSize = try await videoTrack.load(.naturalSize)
         let transform = try await videoTrack.load(.preferredTransform)
-        let hasAudio = !(try await asset.loadTracks(withMediaType: .audio)).isEmpty
 
-        let config = ModeConfig.config(for: mode)
-        let outputSize = Self.outputSize(naturalSize: naturalSize, maxHeight: config.maxHeight)
+        // --- 入力の実測値（v1.1: ここからモードごとに変動式で決める） ---
+        let originalVideoBitrate = Double(try await videoTrack.load(.estimatedDataRate))
+        let nominalFPS = Double(try await videoTrack.load(.nominalFrameRate))
+        let fps = nominalFPS > 0 ? nominalFPS : 30.0
 
-        // 目標サイズ → 合計ビットレート（コンテナマージン約3%を引く）
-        let audioBitrate = hasAudio ? config.audioBitrate : 0
+        var hasAudio = false
+        var originalAudioBitrate: Double = 0
+        var originalSampleRate: Double = 44_100
+        var originalChannels: Int = 2
+        if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first {
+            hasAudio = true
+            originalAudioBitrate = Double(try await audioTrack.load(.estimatedDataRate))
+            if let desc = try await audioTrack.load(.formatDescriptions).first,
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                if asbd.pointee.mSampleRate > 0 { originalSampleRate = asbd.pointee.mSampleRate }
+                if asbd.pointee.mChannelsPerFrame > 0 { originalChannels = Int(asbd.pointee.mChannelsPerFrame) }
+            }
+        }
+        let fileBytes = Self.fileSize(input)
+        let targetRatio = fileBytes > 0 ? Double(targetBytes) / Double(fileBytes) : 1.0
+
+        let tuning = ModeTuning.tuning(for: mode)
+
+        // 目標サイズ → 合計ビットレート予算（コンテナマージン約3%を引く）
         let totalBitrate = Double(targetBytes) * 8.0 * 0.97 / duration
-        var videoBitrate = totalBitrate - Double(audioBitrate)
+
+        // 音声ビットレート: モードの方針で元の音声から決める
+        let audioBitrate: Int
+        let audioSampleRate: Int
+        let audioChannels: Int
+        if hasAudio {
+            let base = originalAudioBitrate > 0 ? originalAudioBitrate : 128_000
+            switch mode {
+            case .quality:
+                // 元の音質をできるだけ維持（96k〜192kに収める）。サンプリングレートとch数も元のまま
+                audioBitrate = Int(min(max(base, 96_000), 192_000))
+                audioSampleRate = Int(min(max(originalSampleRate, 8_000), 48_000))
+                audioChannels = max(1, min(originalChannels, 2))
+            case .balanced:
+                // 元の85%目安、下限96kbpsで音質をある程度守る
+                audioBitrate = Int(min(max(base * 0.85, 96_000), 160_000))
+                audioSampleRate = 44_100
+                audioChannels = 2
+            case .speed:
+                // 音声は64kbpsまで一気に落とす（元がそれ以下なら元のまま）
+                audioBitrate = Int(min(max(base, 32_000), 64_000))
+                audioSampleRate = 44_100
+                audioChannels = 2
+            }
+        } else {
+            audioBitrate = 0
+            audioSampleRate = 44_100
+            audioChannels = 2
+        }
+        // 音声が予算を食い潰さないよう上限をかける
+        let cappedAudio = hasAudio ? min(audioBitrate, Int(totalBitrate * 0.35)) : 0
+
+        var videoBitrate = (totalBitrate - Double(cappedAudio)) * tuning.videoSafetyFactor
+        // 元の映像ビットレートを超える設定は無駄なので上限にする
+        if originalVideoBitrate > 0 {
+            videoBitrate = min(videoBitrate, originalVideoBitrate)
+        }
         guard videoBitrate >= 80_000 else {
             throw CompressionError.targetTooSmall
         }
 
-        var useHEVC = config.preferHEVC
-        var lastOutput: URL?
+        // 解像度候補（元の高さ→段階的に下げる）
+        let candidates = Self.candidateSizes(naturalSize: naturalSize)
+        var outputSize: CGSize
+        switch mode {
+        case .quality:
+            // 解像度は元のまま（上限2160p）。下げるのは最後の手段として再試行時に段階的に
+            outputSize = candidates[0]
+        case .balanced, .speed:
+            // 映像ビットレートで無理なく出せる一番高い解像度を bpp から選ぶ
+            outputSize = Self.pickSize(candidates: candidates, videoBitrate: videoBitrate,
+                                       fps: fps, bppThreshold: tuning.bppThreshold)
+        }
 
-        for attempt in 0..<config.maxAttempts {
+        var useHEVC = tuning.preferHEVC
+        var lastOutput: URL?
+        var smallestOutput: URL?
+        var smallestSize: Int64 = .max
+
+        for attempt in 0..<tuning.maxAttempts {
             if isCancelled { throw CompressionError.cancelled }
             progress(0)
+
+            // 画質優先: 終盤は最後の手段として解像度を1段ずつ下げる
+            // （目標が極端に小さい場合は少し早めに解像度を下げ始める）
+            let stepDownStart = targetRatio < 0.15 ? 3 : 4
+            if mode == .quality, attempt >= stepDownStart {
+                let idx = min(attempt - stepDownStart + 1, candidates.count - 1)
+                outputSize = candidates[idx]
+            }
 
             let output = FileManager.default.temporaryDirectory
                 .appendingPathComponent("sizedown-\(UUID().uuidString).mp4")
@@ -115,7 +197,9 @@ final class VideoCompressor: @unchecked Sendable {
                                      outputSize: outputSize,
                                      transform: transform,
                                      videoBitrate: Int(videoBitrate.rounded()),
-                                     audioBitrate: audioBitrate,
+                                     audioBitrate: cappedAudio,
+                                     audioSampleRate: audioSampleRate,
+                                     audioChannels: audioChannels,
                                      useHEVC: useHEVC,
                                      hasAudio: hasAudio,
                                      duration: duration,
@@ -130,18 +214,27 @@ final class VideoCompressor: @unchecked Sendable {
             }
 
             let size = Self.fileSize(output)
-            lastOutput = output
             if size <= targetBytes {
+                if let smallestOutput, smallestOutput != output {
+                    try? FileManager.default.removeItem(at: smallestOutput)
+                }
                 return output
             }
-            // 収まらなかった → ビットレートを下げて再試行
-            if attempt == config.maxAttempts - 1 {
+            // 収まらなかった場合は一番小さい結果を覚えておき、次を試す
+            if size < smallestSize {
+                if let smallestOutput { try? FileManager.default.removeItem(at: smallestOutput) }
+                smallestSize = size
+                smallestOutput = output
+            } else {
+                try? FileManager.default.removeItem(at: output)
+            }
+            lastOutput = smallestOutput
+            if attempt == tuning.maxAttempts - 1 {
                 // 最後の試行でも収まらなかった場合は、最も小さい結果を返す
+                if let smallestOutput { return smallestOutput }
                 return output
             }
-            try? FileManager.default.removeItem(at: output)
-            lastOutput = nil
-            videoBitrate *= config.bitrateScale
+            videoBitrate *= tuning.bitrateScale
         }
         if let lastOutput { return lastOutput }
         throw CompressionError.exportFailed("圧縮結果を作れませんでした")
@@ -156,6 +249,8 @@ final class VideoCompressor: @unchecked Sendable {
                             transform: CGAffineTransform,
                             videoBitrate: Int,
                             audioBitrate: Int,
+                            audioSampleRate: Int,
+                            audioChannels: Int,
                             useHEVC: Bool,
                             hasAudio: Bool,
                             duration: Double,
@@ -232,8 +327,8 @@ final class VideoCompressor: @unchecked Sendable {
         if audioOutput != nil {
             let audioSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 44_100,
-                AVNumberOfChannelsKey: 2,
+                AVSampleRateKey: audioSampleRate,
+                AVNumberOfChannelsKey: audioChannels,
                 AVEncoderBitRateKey: audioBitrate
             ]
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
@@ -353,6 +448,29 @@ final class VideoCompressor: @unchecked Sendable {
         let evenW = max(2, (Int(width) / 2) * 2)
         let evenH = max(2, (Int(height) / 2) * 2)
         return CGSize(width: evenW, height: evenH)
+    }
+
+    /// 解像度候補: 元の高さ（上限2160p）から段階的に下げたリスト
+    static func candidateSizes(naturalSize: CGSize) -> [CGSize] {
+        let originalHeight = abs(naturalSize.height)
+        guard originalHeight > 0 else { return [CGSize(width: 1280, height: 720)] }
+        var heights: [CGFloat] = [min(originalHeight, 2160)]
+        for h in [1440, 1080, 720, 540, 480, 360] as [CGFloat] where h < heights[0] {
+            heights.append(h)
+        }
+        return heights.map { outputSize(naturalSize: naturalSize, maxHeight: $0) }
+    }
+
+    /// 映像ビットレートで bpp（1画素・1フレームあたりのビット数）の下限を満たす一番高い解像度を選ぶ
+    static func pickSize(candidates: [CGSize], videoBitrate: Double, fps: Double, bppThreshold: Double) -> CGSize {
+        guard let first = candidates.first else { return CGSize(width: 1280, height: 720) }
+        for size in candidates {
+            let pixels = Double(size.width) * Double(size.height)
+            guard pixels > 0 else { continue }
+            let bpp = videoBitrate / (pixels * max(fps, 1))
+            if bpp >= bppThreshold { return size }
+        }
+        return candidates.last ?? first
     }
 
     static func fileSize(_ url: URL) -> Int64 {
