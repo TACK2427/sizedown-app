@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import VideoToolbox
 
 enum CompressionError: LocalizedError {
     case noVideoTrack

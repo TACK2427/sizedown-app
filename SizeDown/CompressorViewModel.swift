@@ -9,16 +9,16 @@ struct PickedMovie: Transferable {
     let url: URL
 
     static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { movie in
+        FileRepresentation(contentType: .movie, exporting: { movie in
             SentTransferredFile(movie.url)
-        } receiving: { received in
+        }, receiving: { received in
             let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
             let dest = FileManager.default.temporaryDirectory
                 .appendingPathComponent("picked-\(UUID().uuidString).\(ext)")
             try? FileManager.default.removeItem(at: dest)
             try FileManager.default.copyItem(at: received.file, to: dest)
             return PickedMovie(url: dest)
-        }
+        })
     }
 }
 
@@ -67,7 +67,7 @@ final class CompressorViewModel: ObservableObject {
             await setVideo(url: movie.url, name: "写真ライブラリの動画")
             return
         }
-        if let data = try? await item.loadTransferable(type: Data.self), let data {
+        if let data = try? await item.loadTransferable(type: Data.self) {
             setPhoto(data: data, name: "写真ライブラリの写真")
             return
         }
