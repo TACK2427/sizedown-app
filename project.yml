@@ -24,6 +24,13 @@ targets:
             base64 -D -i "$B64" -o "$PNG"
             echo "Generated app icon: $PNG ($(stat -f%z "$PNG") bytes)"
           fi
+    info:
+      path: SizeDown/Info.plist
+      properties:
+        CFBundleIcons:
+          CFBundlePrimaryIcon:
+            CFBundleIconFiles: [AppIcon1024, AppIcon180, AppIcon120]
+            CFBundleIconName: AppIcon
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: jp.tack2427.sizedown
