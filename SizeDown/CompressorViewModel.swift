@@ -11,7 +11,7 @@ struct PickedMovie: Transferable {
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(contentType: .movie, exporting: { movie in
             SentTransferredFile(movie.url)
-        }, receiving: { received in
+        }, importing: { received in
             let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
             let dest = FileManager.default.temporaryDirectory
                 .appendingPathComponent("picked-\(UUID().uuidString).\(ext)")
